@@ -141,6 +141,7 @@ pub fn build_args(
             "--no-check-certificates",
             "--newline",
             "--no-playlist",
+            "--embed-metadata",
             "--user-agent",
         ]
         .map(String::from),
@@ -440,6 +441,7 @@ mod tests {
             http,
             via: ResolvedVia::Ytdlp,
             title: None,
+            thumbnail: None,
             duration: None,
             height: None,
         }

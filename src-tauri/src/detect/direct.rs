@@ -54,6 +54,7 @@ fn media(kind: MediaKind, url: &str, hint: &ResolveHint) -> ResolvedMedia {
         http: HttpCtx::for_url(url, hint.referer.as_deref()),
         via: ResolvedVia::Direct,
         title: None,
+        thumbnail: None,
         duration: None,
         height: None,
     }

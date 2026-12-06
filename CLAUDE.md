@@ -39,13 +39,13 @@ Frontend (Astro) --invoke(commande)--> Rust (#[tauri::command])
                  <--events (app.emit)-- queue-update / download-progress / log
 ```
 
-Modules `src-tauri/src/` : `lib.rs` (enregistrement), `model.rs` (HttpCtx, JobCtx, Phase, Progress), `tools.rs` (localisation et lancement sans console des sidecars), `db.rs` (SQLite `<app_data_dir>/lucamedia.db`), `settings.rs`, `queue.rs` (file persistante, un téléchargement à la fois, pause globale), `ytdlp.rs`, `hls/` (playlist, fetch, assemble, file), `verify.rs` (vérification segments + fichier final, `GapReport`), `detect/` (direct, probe, browser), `updater.rs`.
+Modules `src-tauri/src/` : `lib.rs` (enregistrement), `model.rs` (HttpCtx, JobCtx, Phase, Progress), `tools.rs` (localisation et lancement sans console des sidecars), `db.rs` (SQLite `<app_data_dir>/lucamedia.db`), `settings.rs`, `queue.rs` (file persistante, un téléchargement à la fois, pause globale), `ytdlp.rs`, `hls/` (playlist, fetch, assemble, file), `verify.rs` (vérification segments + fichier final, `GapReport`), `library.rs` (affiche + .nfo), `detect/` (direct, probe, browser), `updater.rs`.
 
 Pipeline (`queue.rs`) : `Resolving` (`detect::resolve`) puis HLS : `Downloading`, `Verifying` des segments, `Repairing` si besoin (2 tours max), `Assembling`, `Verifying` du fichier (+ un tour de réparation sur les trous localisés) ; File : `download_file` ; Dash/Ytdlp : `ytdlp::download` ; puis `verify_output`. Statut final `done`, `warning` (fichier gardé, rapport stocké) ou `error` (après `maxRetries`, 403 : 3 essais avec re-résolution). Dossier `work/<id>` gardé en cas d'échec (reprise), supprimé après `done`/`warning`.
 
-- Commandes : `get_settings`, `save_settings`, `queue_state`, `queue_add`, `queue_remove`, `queue_retry`, `queue_cancel`, `queue_clear_finished`, `queue_set_paused`, `verify_again`, `reveal_download`, `open_dest_dir`, `tools_status`, `logs_recent`, plus `app_check_update`, `app_install_update`, `app_uninstall`. Toutes renvoient `Result<T, String>`.
+- Commandes : `get_settings`, `save_settings`, `queue_state`, `queue_add`, `queue_remove`, `queue_retry`, `queue_cancel`, `queue_clear_finished`, `queue_set_paused`, `verify_again`, `queue_set_poster_from_page`, `reveal_download`, `open_dest_dir`, `tools_status`, `logs_recent`, plus `app_check_update`, `app_install_update`, `app_uninstall`. Toutes renvoient `Result<T, String>`.
 - Événements : `queue-update` (`QueueState`), `download-progress` (4/s max), `log` (`LogLine`), `app-update-progress` (`{ downloaded, total }`).
-- Données : `<app_data_dir>/lucamedia.db`, segments dans `<app_data_dir>/work/<id>/`, sortie `<destDir>/<nom>.mp4` (défaut `Vidéos\Lucamedia`).
+- Données : `<app_data_dir>/lucamedia.db`, segments dans `<app_data_dir>/work/<id>/`, sortie rangée par vidéo dans `<destDir>/<nom>/` : `<nom>.mp4`, `poster.jpg` (ou `.png`) et `<nom>.nfo` (Kodi/Jellyfin/Plex) ; défaut `Vidéos\Lucamedia`. Affiche : `ResolvedMedia.thumbnail` (yt-dlp, og:image via le navigateur), sinon recherche sur la page (`library.rs`) ; introuvable → l'UI demande le lien de la page (`queue_set_poster_from_page`).
 
 ## Conventions
 

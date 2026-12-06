@@ -17,8 +17,9 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use crate::db::{now_ms, Db, Download, DownloadStatus};
-use crate::detect::{self, BrowserStatus, MediaKind, ResolveHint, ResolvedMedia};
+use crate::detect::{self, BrowserStatus, MediaKind, ResolveHint, ResolvedMedia, ResolvedVia};
 use crate::hls::{self, HlsDownload, HlsRequest, TrackKind};
+use crate::library::{self, NfoInfo};
 use crate::model::{JobCtx, LogLevel, Phase, Progress};
 use crate::settings::Settings;
 use crate::tools::{self, Tool};
@@ -152,28 +153,42 @@ pub fn default_filename(url: &str) -> String {
     format!("video-{}", now_ms())
 }
 
-fn stem_taken(dir: &Path, stem: &str) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+const VIDEO_EXTS: [&str; 8] = ["mp4", "mkv", "webm", "mov", "m4v", "avi", "flv", "ts"];
+
+/// Un candidat est libre si `dest/<cand>` n'existe pas, ou si c'est un dossier sans `.nfo`
+/// ni vidéo finale `<cand>.<ext>` (reste d'une tentative ratée, réutilisé pour la reprise).
+fn folder_stem_free(dest: &Path, cand: &str) -> bool {
+    let path = dest.join(cand);
+    if !path.exists() {
+        return true;
+    }
+    if !path.is_dir() {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(&path) else {
         return false;
     };
-    entries.filter_map(Result::ok).any(|e| {
-        let path = e.path();
-        let ext = path
+    !entries.filter_map(Result::ok).any(|e| {
+        let p = e.path();
+        if !p.is_file() {
+            return false;
+        }
+        let ext = p
             .extension()
             .map(|x| x.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
-        if matches!(ext.as_str(), "part" | "ytdl" | "temp" | "tmp") {
-            return false;
+        if ext == "nfo" {
+            return true;
         }
-        path.file_stem()
-            .map(|s| s.to_string_lossy().eq_ignore_ascii_case(stem))
-            .unwrap_or(false)
+        VIDEO_EXTS.contains(&ext.as_str())
+            && p.file_stem()
+                .map(|s| s.to_string_lossy().eq_ignore_ascii_case(cand))
+                .unwrap_or(false)
     })
 }
 
-/// Premier nom libre dans `dir` : `base`, puis `base_2`, `base_3`…
-/// (un nom est pris dès qu'un fichier porte ce nom, quelle que soit l'extension).
-pub fn unique_stem(dir: &Path, base: &str) -> String {
+/// Premier nom de dossier libre dans `dest` : `base`, puis `base_2`, `base_3`…
+pub fn unique_folder_stem(dest: &Path, base: &str) -> String {
     let base = if base.is_empty() { "video" } else { base };
     let mut n = 1u32;
     loop {
@@ -182,7 +197,7 @@ pub fn unique_stem(dir: &Path, base: &str) -> String {
         } else {
             format!("{base}_{n}")
         };
-        if !stem_taken(dir, &candidate) {
+        if folder_stem_free(dest, &candidate) {
             return candidate;
         }
         n += 1;
@@ -606,7 +621,7 @@ async fn process(
     let stem = match &run.stem {
         Some(stem) => stem.clone(),
         None => {
-            let stem = unique_stem(&dest, &filename);
+            let stem = unique_folder_stem(&dest, &filename);
             run.stem = Some(stem.clone());
             stem
         }
@@ -616,26 +631,123 @@ async fn process(
         q.emit_queue();
     }
 
-    // 3. Téléchargement et vérification
-    match media.kind {
+    // 3. Téléchargement et vérification, dans un dossier dédié
+    let folder = dest.join(&stem);
+    tokio::fs::create_dir_all(&folder)
+        .await
+        .with_context(|| format!("création du dossier {}", folder.display()))?;
+    let outcome = match media.kind {
         MediaKind::Hls => {
-            let output = dest.join(format!("{stem}.mp4"));
+            let output = folder.join(format!("{stem}.mp4"));
             let work_dir = q.work_root.join(id.to_string());
-            process_hls(q, id, s, ctx, &media, &work_dir, &output).await
+            let title = media.title.as_deref().unwrap_or(&stem);
+            process_hls(q, id, s, ctx, &media, &work_dir, &output, title).await?
         }
         MediaKind::File => {
-            let output = dest.join(format!("{stem}.{}", file_ext_from_url(&media.url)));
+            let output = folder.join(format!("{stem}.{}", file_ext_from_url(&media.url)));
             let _ = tokio::fs::remove_file(&output).await;
             phase(ctx, Phase::Downloading);
             hls::file::download_file(&media.url, &media.http, &output, ctx).await?;
-            finish_with_verification(s, ctx, output, media.duration, None).await
+            finish_with_verification(s, ctx, output, media.duration, None).await?
         }
         MediaKind::Dash | MediaKind::Ytdlp => {
             phase(ctx, Phase::Downloading);
-            let output = ytdlp::download(&media, &dest.join(&stem), ctx).await?;
-            finish_with_verification(s, ctx, output, media.duration, None).await
+            let output = ytdlp::download(&media, &folder.join(&stem), ctx).await?;
+            finish_with_verification(s, ctx, output, media.duration, None).await?
+        }
+    };
+
+    // 4. Rangement (affiche + NFO), non bloquant
+    if let Err(e) = arrange(q, id, ctx, &dl, &media, &folder, &stem).await {
+        if ctx.is_cancelled() {
+            return Err(e);
+        }
+        ctx.warn(format!("Rangement incomplet : {e:#}"));
+    }
+    Ok(outcome)
+}
+
+/// Télécharge l'affiche et écrit le NFO. Les erreurs d'affiche/NFO ne font pas échouer le téléchargement.
+async fn arrange(
+    q: &Arc<Inner>,
+    id: i64,
+    ctx: &JobCtx,
+    dl: &Download,
+    media: &ResolvedMedia,
+    folder: &Path,
+    stem: &str,
+) -> anyhow::Result<()> {
+    ctx.check()?;
+    let page_referer = dl
+        .referer
+        .clone()
+        .or_else(|| (media.via != ResolvedVia::Direct).then(|| dl.url.clone()));
+    let mut poster: Option<PathBuf> = None;
+
+    if let Some(thumb) = media.thumbnail.as_deref().filter(|t| !t.trim().is_empty()) {
+        match library::download_poster(thumb, page_referer.as_deref(), folder, ctx).await {
+            Ok(p) => poster = Some(p),
+            Err(e) if ctx.is_cancelled() => return Err(e),
+            Err(e) => ctx.warn(format!("Affiche indisponible : {e:#}")),
         }
     }
+    if poster.is_none() {
+        let mut pages: Vec<String> = Vec::new();
+        if let Some(r) = &dl.referer {
+            pages.push(r.clone());
+        }
+        if media.via != ResolvedVia::Direct && !pages.contains(&dl.url) {
+            pages.push(dl.url.clone());
+        }
+        for page in pages {
+            ctx.check()?;
+            match library::find_poster_on_page(&page, ctx).await {
+                Ok(Some(img)) => {
+                    match library::download_poster(&img, Some(&page), folder, ctx).await {
+                        Ok(p) => {
+                            poster = Some(p);
+                            break;
+                        }
+                        Err(e) if ctx.is_cancelled() => return Err(e),
+                        Err(e) => ctx.warn(format!("Affiche indisponible : {e:#}")),
+                    }
+                }
+                Ok(None) => {}
+                Err(e) if ctx.is_cancelled() => return Err(e),
+                Err(e) => ctx.warn(format!("Recherche d'affiche impossible : {e:#}")),
+            }
+        }
+    }
+
+    let poster_file = poster
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned());
+    match &poster {
+        Some(p) => {
+            let _ = q.db.set_poster(id, Some(&p.to_string_lossy()));
+        }
+        None => ctx.info(
+            "Aucune affiche trouvée : collez le lien de la page de la vidéo pour la récupérer.",
+        ),
+    }
+
+    let title = media
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .unwrap_or(stem);
+    let info = NfoInfo {
+        title,
+        source_url: dl.referer.as_deref().unwrap_or(&dl.url),
+        duration_s: media.duration,
+        poster_file: poster_file.as_deref(),
+    };
+    if let Err(e) = library::write_nfo(folder, stem, &info) {
+        ctx.warn(format!("Écriture du NFO impossible : {e:#}"));
+    }
+    Ok(())
 }
 
 /// Vérifie le fichier final (si activé). Un échec de la vérification elle-même n'invalide pas le fichier.
@@ -749,6 +861,7 @@ async fn process_hls(
     media: &ResolvedMedia,
     work_dir: &Path,
     output: &Path,
+    title: &str,
 ) -> anyhow::Result<Outcome> {
     let req = HlsRequest {
         url: media.url.clone(),
@@ -773,7 +886,7 @@ async fn process_hls(
     ctx.check()?;
     phase(ctx, Phase::Assembling);
     let _ = tokio::fs::remove_file(output).await;
-    hls::assemble(&dl, output, ctx).await?;
+    hls::assemble(&dl, output, Some(title), ctx).await?;
 
     if !s.verify_after_download {
         return Ok(Outcome {
@@ -815,7 +928,7 @@ async fn process_hls(
                 ctx.check()?;
                 phase(ctx, Phase::Assembling);
                 let _ = tokio::fs::remove_file(output).await;
-                hls::assemble(&dl, output, ctx).await?;
+                hls::assemble(&dl, output, Some(title), ctx).await?;
                 outcome =
                     finish_with_verification(s, ctx, output.to_path_buf(), expected, Some(&dl)).await?;
             }
@@ -1004,6 +1117,76 @@ pub async fn verify_again(q: State<'_, Queue>, id: i64) -> Result<QueueState, St
 }
 
 #[tauri::command]
+pub async fn queue_set_poster_from_page(
+    q: State<'_, Queue>,
+    id: i64,
+    page_url: String,
+) -> Result<QueueState, String> {
+    let inner = q.0.clone();
+    let dl = inner
+        .db
+        .get(id)
+        .map_err(err)?
+        .ok_or("Élément introuvable")?;
+    let output = dl
+        .output_path
+        .as_deref()
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .ok_or("Aucun fichier téléchargé pour cet élément.")?;
+    let folder = output
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or("Aucun fichier téléchargé pour cet élément.")?;
+    let folder_name = folder
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if folder_name != dl.filename {
+        return Err("Ce téléchargement n'est pas rangé dans un dossier dédié.".into());
+    }
+    let page_url = page_url.trim().to_string();
+    let valid = url::Url::parse(&page_url)
+        .map(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
+        .unwrap_or(false);
+    if !valid {
+        return Err("Lien invalide".into());
+    }
+
+    let ctx = inner.job_ctx(id, CancellationToken::new());
+    let found = library::find_poster_on_page(&page_url, &ctx)
+        .await
+        .map_err(err)?
+        .ok_or("Aucune affiche trouvée sur cette page.")?;
+    let poster = library::download_poster(&found, Some(&page_url), &folder, &ctx)
+        .await
+        .map_err(err)?;
+    inner
+        .db
+        .set_poster(id, Some(&poster.to_string_lossy()))
+        .map_err(err)?;
+    let poster_file = poster
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let nfo = folder.join(format!("{}.nfo", dl.filename));
+    if nfo.is_file() {
+        library::set_nfo_poster(&nfo, &poster_file).map_err(err)?;
+    } else {
+        let info = NfoInfo {
+            title: &dl.filename,
+            source_url: &page_url,
+            duration_s: None,
+            poster_file: Some(&poster_file),
+        };
+        library::write_nfo(&folder, &dl.filename, &info).map_err(err)?;
+    }
+    ctx.info("Affiche enregistrée");
+    inner.emit_queue();
+    inner.snapshot().map_err(err)
+}
+
+#[tauri::command]
 pub async fn reveal_download(q: State<'_, Queue>, id: i64) -> Result<(), String> {
     let inner = &q.0;
     let dl = inner
@@ -1157,19 +1340,26 @@ mod tests {
     }
 
     #[test]
-    fn unique_stem_adds_suffix_on_collision() {
-        let dir = tempfile::tempdir().unwrap();
-        assert_eq!(unique_stem(dir.path(), "film"), "film");
-        std::fs::write(dir.path().join("film.mp4"), b"x").unwrap();
-        assert_eq!(unique_stem(dir.path(), "film"), "film_2");
-        std::fs::write(dir.path().join("film_2.mkv"), b"x").unwrap();
-        assert_eq!(unique_stem(dir.path(), "film"), "film_3");
-        // insensible à la casse, et les restes yt-dlp ne comptent pas
-        std::fs::write(dir.path().join("Autre.MP4"), b"x").unwrap();
-        assert_eq!(unique_stem(dir.path(), "autre"), "autre_2");
-        std::fs::write(dir.path().join("zzz.mp4.part"), b"x").unwrap();
-        assert_eq!(unique_stem(dir.path(), "zzz"), "zzz");
-        assert_eq!(unique_stem(dir.path(), ""), "video");
+    fn unique_folder_stem_reuses_failed_attempts() {
+        let dir = std::env::temp_dir().join(format!("lucamedia-test-{}", now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(unique_folder_stem(&dir, "film"), "film");
+        assert_eq!(unique_folder_stem(&dir, ""), "video");
+        // dossier vide ou avec restes partiels : réutilisé
+        std::fs::create_dir_all(dir.join("film")).unwrap();
+        std::fs::write(dir.join("film").join("film.mp4.part"), b"x").unwrap();
+        assert_eq!(unique_folder_stem(&dir, "film"), "film");
+        // vidéo finale présente : pris
+        std::fs::write(dir.join("film").join("film.MP4"), b"x").unwrap();
+        assert_eq!(unique_folder_stem(&dir, "film"), "film_2");
+        // nfo présent : pris
+        std::fs::create_dir_all(dir.join("film_2")).unwrap();
+        std::fs::write(dir.join("film_2").join("film_2.nfo"), b"x").unwrap();
+        assert_eq!(unique_folder_stem(&dir, "film"), "film_3");
+        // un fichier du même nom : pris
+        std::fs::write(dir.join("autre"), b"x").unwrap();
+        assert_eq!(unique_folder_stem(&dir, "autre"), "autre_2");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

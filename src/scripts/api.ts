@@ -32,6 +32,7 @@ export type Download = {
   retryCount: number;
   error: string | null;
   outputPath: string | null;
+  posterPath: string | null;
   resolvedVia: 'direct' | 'ytdlp' | 'browser' | null;
   mediaKind: 'hls' | 'dash' | 'file' | 'ytdlp' | null;
   quality: string | null;
@@ -92,6 +93,8 @@ export const queueCancel = (id: number) => invoke<QueueState>('queue_cancel', { 
 export const queueClearFinished = () => invoke<QueueState>('queue_clear_finished');
 export const queueSetPaused = (paused: boolean) => invoke<QueueState>('queue_set_paused', { paused });
 export const verifyAgain = (id: number) => invoke<QueueState>('verify_again', { id });
+export const setPosterFromPage = (id: number, pageUrl: string) =>
+  invoke<QueueState>('queue_set_poster_from_page', { id, pageUrl });
 export const revealDownload = (id: number) => invoke<null>('reveal_download', { id });
 export const openDestDir = () => invoke<null>('open_dest_dir');
 export const toolsStatus = () => invoke<ToolsStatus>('tools_status');

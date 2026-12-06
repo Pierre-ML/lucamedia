@@ -84,6 +84,8 @@ pub struct Download {
     pub media_kind: Option<MediaKind>,
     pub quality: Option<String>,
     pub report: Option<GapReport>,
+    /// Chemin de l'affiche (`poster.jpg`) rangée avec la vidéo.
+    pub poster_path: Option<String>,
     pub created_at: i64,
     pub finished_at: Option<i64>,
 }
@@ -103,7 +105,7 @@ fn parse_enum<T: DeserializeOwned>(s: Option<String>) -> Option<T> {
 
 const COLS: &str = "id, url, filename, name_is_custom, referer, status, phase, progress_percent, \
 downloaded_bytes, total_bytes, speed_bps, eta_seconds, segments_done, segments_total, retry_count, \
-error, output_path, resolved_via, media_kind, quality, report, created_at, finished_at";
+error, output_path, resolved_via, media_kind, quality, report, created_at, finished_at, poster_path";
 
 fn row_to_download(r: &Row<'_>) -> rusqlite::Result<Download> {
     let opt_u64 = |i: usize| -> rusqlite::Result<Option<u64>> {
@@ -138,6 +140,7 @@ fn row_to_download(r: &Row<'_>) -> rusqlite::Result<Download> {
         report: report.and_then(|s| serde_json::from_str(&s).ok()),
         created_at: r.get(21)?,
         finished_at: r.get(22)?,
+        poster_path: r.get(23)?,
     })
 }
 
@@ -189,7 +192,8 @@ impl Db {
                  quality TEXT,
                  report TEXT,
                  created_at INTEGER NOT NULL,
-                 finished_at INTEGER
+                 finished_at INTEGER,
+                 poster_path TEXT
              );
              CREATE TABLE IF NOT EXISTS settings (
                  key TEXT PRIMARY KEY,
@@ -197,6 +201,17 @@ impl Db {
              );",
         )
         .context("création du schéma SQLite")?;
+        // Migration : bases créées avant l'ajout de `poster_path`.
+        let has_poster = {
+            let mut stmt = conn.prepare("PRAGMA table_info(downloads)")?;
+            let names = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            let names = names.collect::<rusqlite::Result<Vec<_>>>()?;
+            names.iter().any(|n| n == "poster_path")
+        };
+        if !has_poster {
+            conn.execute("ALTER TABLE downloads ADD COLUMN poster_path TEXT", [])
+                .context("migration poster_path")?;
+        }
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -387,9 +402,17 @@ impl Db {
             "UPDATE downloads SET status = 'pending', retry_count = 0, error = NULL, phase = NULL,
                  progress_percent = 0, downloaded_bytes = 0, total_bytes = NULL, speed_bps = NULL,
                  eta_seconds = NULL, segments_done = NULL, segments_total = NULL, report = NULL,
-                 finished_at = NULL
+                 finished_at = NULL, poster_path = NULL
              WHERE id = ?1",
             params![id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_poster(&self, id: i64, path: Option<&str>) -> anyhow::Result<()> {
+        self.conn().execute(
+            "UPDATE downloads SET poster_path = ?2 WHERE id = ?1",
+            params![id, path],
         )?;
         Ok(())
     }
@@ -590,6 +613,51 @@ mod tests {
         assert_eq!(db.all().unwrap().len(), 1);
         assert!(db.delete(a).unwrap());
         assert!(!db.delete(a).unwrap());
+    }
+
+    #[test]
+    fn set_poster_and_reset() {
+        let db = Db::open_in_memory().unwrap();
+        let a = db.add("https://a.example/a", "a", false, None).unwrap();
+        assert_eq!(db.get(a).unwrap().unwrap().poster_path, None);
+        db.set_poster(a, Some("C:/a/poster.jpg")).unwrap();
+        let d = db.get(a).unwrap().unwrap();
+        assert_eq!(d.poster_path.as_deref(), Some("C:/a/poster.jpg"));
+        let json = serde_json::to_value(&d).unwrap();
+        assert_eq!(json["posterPath"], "C:/a/poster.jpg");
+        db.reset_for_retry(a).unwrap();
+        assert_eq!(db.get(a).unwrap().unwrap().poster_path, None);
+    }
+
+    #[test]
+    fn migrates_database_without_poster_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE downloads (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT, url TEXT NOT NULL, filename TEXT NOT NULL,
+                     name_is_custom INTEGER NOT NULL DEFAULT 0, referer TEXT,
+                     status TEXT NOT NULL DEFAULT 'pending', phase TEXT,
+                     progress_percent REAL NOT NULL DEFAULT 0, downloaded_bytes INTEGER NOT NULL DEFAULT 0,
+                     total_bytes INTEGER, speed_bps INTEGER, eta_seconds INTEGER, segments_done INTEGER,
+                     segments_total INTEGER, retry_count INTEGER NOT NULL DEFAULT 0, error TEXT,
+                     output_path TEXT, resolved_via TEXT, media_kind TEXT, quality TEXT, report TEXT,
+                     created_at INTEGER NOT NULL, finished_at INTEGER
+                 );
+                 INSERT INTO downloads (url, filename, created_at) VALUES ('https://a.example/a', 'a', 1);",
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let d = db.all().unwrap().remove(0);
+        assert_eq!(d.poster_path, None);
+        db.set_poster(d.id, Some("p.jpg")).unwrap();
+        assert_eq!(db.get(d.id).unwrap().unwrap().poster_path.as_deref(), Some("p.jpg"));
+        // Réouverture : la migration est idempotente.
+        drop(db);
+        assert!(Db::open(&path).is_ok());
     }
 
     #[test]

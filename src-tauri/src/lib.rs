@@ -1,6 +1,7 @@
 mod db;
 mod detect;
 mod hls;
+mod library;
 mod model;
 mod queue;
 mod settings;
@@ -29,6 +30,7 @@ pub fn run() {
             queue::queue_clear_finished,
             queue::queue_set_paused,
             queue::verify_again,
+            queue::queue_set_poster_from_page,
             queue::reveal_download,
             queue::open_dest_dir,
             queue::tools_status,

@@ -56,6 +56,8 @@ pub struct ResolvedMedia {
     pub http: HttpCtx,
     pub via: ResolvedVia,
     pub title: Option<String>,
+    /// URL absolue de l'affiche/miniature de la vidéo, si connue.
+    pub thumbnail: Option<String>,
     pub duration: Option<f64>,
     pub height: Option<u32>,
 }

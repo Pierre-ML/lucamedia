@@ -56,7 +56,7 @@ fn part_path(output: &Path) -> PathBuf {
 }
 
 /// Arguments ffmpeg (hors chemin de sortie temporaire).
-fn build_args(dl: &HlsDownload, part: &Path, aac_bsf: bool) -> Vec<String> {
+fn build_args(dl: &HlsDownload, part: &Path, aac_bsf: bool, title: Option<&str>) -> Vec<String> {
     let mut a: Vec<String> = ["-hide_banner", "-nostdin", "-stats", "-y"]
         .iter()
         .map(|s| s.to_string())
@@ -86,6 +86,10 @@ fn build_args(dl: &HlsDownload, part: &Path, aac_bsf: bool) -> Vec<String> {
     a.extend(["-c", "copy"].map(String::from));
     if aac_bsf {
         a.extend(["-bsf:a", "aac_adtstoasc"].map(String::from));
+    }
+    if let Some(t) = title.map(str::trim).filter(|t| !t.is_empty()) {
+        a.push("-metadata".into());
+        a.push(format!("title={t}"));
     }
     a.extend(["-movflags", "+faststart", "-f", "mp4"].map(String::from));
     a.push(part.to_string_lossy().into_owned());
@@ -213,7 +217,12 @@ async fn run_ffmpeg(args: &[String], expected: f64, ctx: &JobCtx) -> Result<Run>
 }
 
 /// Assemble les pistes locales en un MP4 (`-c copy`). Écrit dans `output` par un `.part.mp4`.
-pub async fn assemble(dl: &HlsDownload, output: &Path, ctx: &JobCtx) -> Result<()> {
+pub async fn assemble(
+    dl: &HlsDownload,
+    output: &Path,
+    title: Option<&str>,
+    ctx: &JobCtx,
+) -> Result<()> {
     ctx.check()?;
     if let Some(dir) = output.parent() {
         if !dir.as_os_str().is_empty() {
@@ -249,7 +258,7 @@ pub async fn assemble(dl: &HlsDownload, output: &Path, ctx: &JobCtx) -> Result<(
     let expected = dl.video.expected_duration;
     let mut last_err = String::new();
     for (n, bsf) in attempts.iter().enumerate() {
-        let args = build_args(dl, &part, *bsf);
+        let args = build_args(dl, &part, *bsf, title);
         match run_ffmpeg(&args, expected, ctx).await {
             Ok(Run::Ok) => {
                 tokio::fs::rename(&part, output).await.map_err(|e| {
@@ -324,7 +333,7 @@ mod tests {
 
     #[test]
     fn hls_args_sans_audio_separe() {
-        let a = build_args(&dl(false), Path::new("out.part.mp4"), false);
+        let a = build_args(&dl(false), Path::new("out.part.mp4"), false, None);
         let s = a.join(" ");
         assert!(s.contains("-allowed_extensions ALL -protocol_whitelist file,crypto,data -i W/video.m3u8"));
         assert!(s.contains("-map 0:v:0? -map 0:a:0?"));
@@ -338,7 +347,7 @@ mod tests {
 
     #[test]
     fn hls_args_avec_audio_separe_et_bsf() {
-        let a = build_args(&dl(true), Path::new("o.part.mp4"), true);
+        let a = build_args(&dl(true), Path::new("o.part.mp4"), true, None);
         let s = a.join(" ");
         assert!(s.contains("-i W/video.m3u8"));
         assert!(s.contains("-i W/audio.m3u8"));
@@ -393,7 +402,7 @@ mod tests {
         let dl = crate::hls::download(&req, &ctx).await.unwrap();
         assert_eq!(dl.video.init_segment.is_some(), fmp4);
         let out = work.join("sortie").join("film.mp4");
-        crate::hls::assemble(&dl, &out, &ctx).await.unwrap();
+        crate::hls::assemble(&dl, &out, None, &ctx).await.unwrap();
         assert!(out.exists());
         assert!(!part_path(&out).exists());
 
@@ -427,7 +436,7 @@ mod tests {
     async fn hls_assemble_annule() {
         let ctx = JobCtx::noop();
         ctx.cancel.cancel();
-        let err = assemble(&dl(false), Path::new("x.mp4"), &ctx).await.unwrap_err();
+        let err = assemble(&dl(false), Path::new("x.mp4"), None, &ctx).await.unwrap_err();
         assert_eq!(err.to_string(), "Annulé");
     }
 

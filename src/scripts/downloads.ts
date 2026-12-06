@@ -7,6 +7,7 @@ import {
   queueClearFinished,
   queueSetPaused,
   verifyAgain,
+  setPosterFromPage,
   revealDownload,
   openDestDir,
   queueState,
@@ -218,7 +219,58 @@ function splitError(raw: string | null): { first: string; full: string | null } 
 function signature(d: Download, paused: boolean): string {
   const common = [d.status, d.filename, d.url, d.quality, d.resolvedVia, d.retryCount, d.mediaKind];
   if (d.status === 'running') return JSON.stringify(common);
-  return JSON.stringify([...common, d.error, d.finishedAt, d.totalBytes, d.downloadedBytes, d.outputPath, d.report, d.status === 'pending' && paused]);
+  return JSON.stringify([...common, d.error, d.finishedAt, d.totalBytes, d.downloadedBytes, d.outputPath, d.posterPath, d.report, d.status === 'pending' && paused]);
+}
+
+/** Vidéo rangée dans son dossier (dossier parent = nom du fichier) mais sans affiche. */
+function needsPoster(d: Download): boolean {
+  if ((d.status !== 'done' && d.status !== 'warning') || !d.outputPath || d.posterPath) return false;
+  const parts = d.outputPath.split(/[\\/]+/).filter(Boolean);
+  return parts.length >= 2 && parts[parts.length - 2] === d.filename;
+}
+
+function posterForm(id: number): HTMLElement {
+  const box = el('div', 'flex flex-col gap-2 rounded-lg border border-border bg-code px-4 py-3 text-sm');
+  const label = el('p', 'text-muted', 'Affiche introuvable. Collez le lien de la page de la vidéo :');
+  const row = el('div', 'flex flex-wrap items-center gap-2');
+  const input = el('input', 'field min-w-0 flex-1');
+  input.type = 'url';
+  input.placeholder = 'https://…';
+  input.setAttribute('aria-label', "Lien de la page de la vidéo pour chercher l'affiche");
+  const go = el('button', `${BTN} shrink-0`, "Chercher l'affiche");
+  go.type = 'button';
+  const submitPoster = async (): Promise<void> => {
+    const url = input.value.trim();
+    if (!url) {
+      toast('Collez le lien de la page de la vidéo.', 'err');
+      input.focus();
+      return;
+    }
+    go.disabled = true;
+    go.textContent = 'Recherche…';
+    try {
+      applyQueue(await setPosterFromPage(id, url));
+      toast('Affiche récupérée', 'ok');
+    } catch (e) {
+      toast(errMsg(e), 'err');
+      go.disabled = false;
+      go.textContent = "Chercher l'affiche";
+    }
+  };
+  go.addEventListener('click', (e) => {
+    e.stopPropagation();
+    void submitPoster();
+  });
+  input.addEventListener('click', (e) => e.stopPropagation());
+  input.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' || e.isComposing) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (!go.disabled) void submitPoster();
+  });
+  row.append(input, go);
+  box.append(label, row);
+  return box;
 }
 
 function buildCard(d: Download, paused: boolean): Card {
@@ -253,6 +305,7 @@ function buildCard(d: Download, paused: boolean): Card {
   let segValue: HTMLElement | null = null;
   const detailRows: [string, string | HTMLElement][] = [['Lien', el('span', 'break-all font-mono text-xs', d.url)]];
   if (d.outputPath) detailRows.push(['Fichier', el('span', 'break-all font-mono text-xs', d.outputPath)]);
+  if (d.posterPath) detailRows.push(['Affiche', el('span', 'break-all font-mono text-xs', d.posterPath)]);
   if (d.quality) detailRows.push(['Qualité', d.quality]);
   if (d.resolvedVia) detailRows.push(['Origine', VIA[d.resolvedVia]]);
   if (running) {
@@ -313,6 +366,7 @@ function buildCard(d: Download, paused: boolean): Card {
     root.append(line);
   }
   details.append(infoRows(detailRows));
+  if (finished && needsPoster(d)) root.append(posterForm(d.id));
 
   // Actions secondaires à gauche et panneaux repliables à droite : sur une ligne à part s'il y a des actions,
   // sinon à droite de la ligne d'état.

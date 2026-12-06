@@ -117,6 +117,7 @@ pub fn parse_ytdlp_json(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let thumbnail = thumbnail_of(info);
     let duration = info
         .get("duration")
         .and_then(Value::as_f64)
@@ -173,6 +174,7 @@ pub fn parse_ytdlp_json(
                 http,
                 via: ResolvedVia::Ytdlp,
                 title,
+                thumbnail,
                 duration,
                 height,
             });
@@ -185,15 +187,95 @@ pub fn parse_ytdlp_json(
         http: HttpCtx::for_url(page_url, hint_referer),
         via: ResolvedVia::Ytdlp,
         title,
+        thumbnail,
         duration,
         height,
     })
+}
+
+fn is_http_url(s: &str) -> bool {
+    s.starts_with("http://") || s.starts_with("https://")
+}
+
+/// Affiche d'après le JSON yt-dlp : `thumbnail`, sinon la meilleure entrée de `thumbnails`.
+fn thumbnail_of(info: &Value) -> Option<String> {
+    if let Some(t) = info
+        .get("thumbnail")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && is_http_url(s))
+    {
+        return Some(t.to_string());
+    }
+    let list = info.get("thumbnails")?.as_array()?;
+    let valid: Vec<&Value> = list
+        .iter()
+        .filter(|t| {
+            t.get("url")
+                .and_then(Value::as_str)
+                .is_some_and(|u| is_http_url(u.trim()))
+        })
+        .collect();
+    let by_pref = valid
+        .iter()
+        .filter_map(|t| t.get("preference").and_then(Value::as_f64).map(|p| (p, *t)))
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, t)| t);
+    let chosen = by_pref
+        .or_else(|| {
+            valid
+                .iter()
+                .filter_map(|t| {
+                    let w = t.get("width").and_then(Value::as_u64)?;
+                    let h = t.get("height").and_then(Value::as_u64)?;
+                    Some((w * h, *t))
+                })
+                .filter(|(a, _)| *a > 0)
+                .max_by_key(|(a, _)| *a)
+                .map(|(_, t)| t)
+        })
+        .or_else(|| valid.last().copied())?;
+    chosen
+        .get("url")
+        .and_then(Value::as_str)
+        .map(|u| u.trim().to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn affiche_directe() {
+        let j = json!({"thumbnail":"https://ex/a.jpg","url":"https://ex/v.mp4","protocol":"https"});
+        let m = parse_ytdlp_json(&j, "https://ex/p", None).unwrap();
+        assert_eq!(m.thumbnail.as_deref(), Some("https://ex/a.jpg"));
+    }
+
+    #[test]
+    fn affiche_depuis_liste() {
+        let j = json!({"url":"https://ex/v.mp4","protocol":"https","thumbnails":[
+            {"url":"https://ex/petite.jpg","width":10,"height":10},
+            {"url":"https://ex/grande.jpg","width":100,"height":50},
+            {"url":"data:xx","width":999,"height":999}
+        ]});
+        let m = parse_ytdlp_json(&j, "https://ex/p", None).unwrap();
+        assert_eq!(m.thumbnail.as_deref(), Some("https://ex/grande.jpg"));
+        let j = json!({"url":"https://ex/v.mp4","protocol":"https","thumbnails":[
+            {"url":"https://ex/a.jpg","preference":-2},
+            {"url":"https://ex/b.jpg","preference":1}
+        ]});
+        let m = parse_ytdlp_json(&j, "https://ex/p", None).unwrap();
+        assert_eq!(m.thumbnail.as_deref(), Some("https://ex/b.jpg"));
+    }
+
+    #[test]
+    fn affiche_absente() {
+        let j = json!({"url":"https://ex/v.mp4","protocol":"https"});
+        let m = parse_ytdlp_json(&j, "https://ex/p", None).unwrap();
+        assert!(m.thumbnail.is_none());
+    }
 
     #[test]
     fn hls_avec_manifest() {

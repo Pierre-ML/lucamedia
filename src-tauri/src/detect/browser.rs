@@ -1485,6 +1485,34 @@ async fn session(
         .and_then(|v| v["result"]["value"].as_str().map(|s| s.trim().to_string()))
         .filter(|t| !t.is_empty());
 
+    const THUMB_JS: &str = r#"(() => { try {
+  const abs = (x) => { try { return x ? new URL(x, location.href).href : null; } catch (e) { return null; } };
+  const attrs = [['meta[property="og:image"]','content'],['meta[property="og:image:url"]','content'],
+    ['meta[name="twitter:image"]','content'],['meta[property="twitter:image"]','content'],
+    ['link[rel="image_src"]','href']];
+  for (const [sel, at] of attrs) {
+    const el = document.querySelector(sel);
+    const v = el && (el.getAttribute(at) || '').trim();
+    if (v) { const u = abs(v); if (u) return u; }
+  }
+  for (const v of document.querySelectorAll('video[poster]')) {
+    const p = (v.getAttribute('poster') || '').trim();
+    if (p) { const u = abs(p); if (u) return u; }
+  }
+  return null;
+} catch (e) { return null; } })()"#;
+    let thumbnail = cdp
+        .call_t(
+            "Runtime.evaluate",
+            json!({"expression": THUMB_JS, "returnByValue": true}),
+            Some(&page_sid),
+            Duration::from_secs(3),
+        )
+        .await
+        .ok()
+        .and_then(|v| v["result"]["value"].as_str().map(|s| s.trim().to_string()))
+        .filter(|u| u.starts_with("http://") || u.starts_with("https://"));
+
     let cookies = cookie_header(cdp, &page_sid, &[c.url.as_str()]).await.or(cookies_all);
     Ok(Observed {
         media: Some(ResolvedMedia {
@@ -1493,6 +1521,7 @@ async fn session(
             http: http_for(&c, url, cookies),
             via: ResolvedVia::Browser,
             title,
+            thumbnail,
             duration: None,
             height: None,
         }),
